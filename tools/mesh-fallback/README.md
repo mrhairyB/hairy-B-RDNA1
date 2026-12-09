@@ -8,7 +8,7 @@ These sources implement the scratch layout and the GPU passes before and after m
 
 ## Integration requirements
 
-The eventual LARP mesh compute translator must write vertex records and index triples into the layout described by `IndexedScratch`. Its generated vertex shader must read those records and emit the original mesh output signature. The command recorder must order the conversion, metadata initialization, compute expansion, metadata finalization, and indexed draw with appropriate barriers. It must retain the scratch resources through submission fences and handle oversized jobs and per-primitive outputs before enabling fallback globally. The current converter bounds a single batch and does not replay work that exceeds its capacity.
+The LARP shader crate now has `indexed_mesh_vertex_shader`, a vertex shader generator for the unpacked indexed layout. Its output passed Microsoft DXIL validation for a synthetic mesh shader with position and texture coordinates. The compute translator still needs to write matching vertex records and index triples. Pipelines with per-primitive outputs also need a separate path. The command recorder must order the conversion, metadata initialization, compute expansion, metadata finalization, and indexed draw with appropriate barriers. It must retain the scratch resources through submission fences and handle oversized jobs and per-primitive outputs before enabling fallback globally. The current converter bounds a single batch and does not replay work that exceeds its capacity.
 
 These files are not yet called by LARP. The startup mesh-shader check remains active. No replacement executable is built by these steps.
 
