@@ -1,0 +1,660 @@
+From 6188b32ad63170f134aa245a9b059b04df00985a Mon Sep 17 00:00:00 2001
+From: gamingwithhomie <gamingwithhomie@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 00:57:52 -0500
+Subject: [PATCH 1/2] Backport PR #684 computed barycentrics to LARP AMD
+ v1.3.0-amd-rc.2
+
+Adapt upstream 501400907d903c7427209ce51664d6c83c1f86a4. Keep the release pipeline scheduling and crash handling.
+---
+ crates/larp-gpu/src/baryprobe.rs              |  90 +++++++++
+ .../larp-gpu/src/baryprobe/probe.pixel.dxil   | Bin 0 -> 3172 bytes
+ .../larp-gpu/src/baryprobe/probe.pixel.hlsl   |   1 +
+ .../larp-gpu/src/baryprobe/probe.rootsig.bin  | Bin 0 -> 68 bytes
+ .../larp-gpu/src/baryprobe/probe.vertex.dxil  | Bin 0 -> 3020 bytes
+ .../larp-gpu/src/baryprobe/probe.vertex.hlsl  |   2 +
+ crates/larp-gpu/src/host.rs                   |   1 +
+ crates/larp-gpu/src/lib.rs                    |   1 +
+ crates/larp-gpu/src/shader_cache.rs           |   1 +
+ crates/larp-shader/src/emit/bitcode/opt.rs    |   7 +
+ crates/larp-shader/src/emit/lower.rs          | 181 +++++++++++++++++-
+ crates/larp-shader/src/emit/mod.rs            |  10 +-
+ crates/larp-shader/src/emit/shader.rs         |   8 +
+ crates/larp-shader/src/lib.rs                 |   1 +
+ 14 files changed, 300 insertions(+), 3 deletions(-)
+ create mode 100644 crates/larp-gpu/src/baryprobe.rs
+ create mode 100644 crates/larp-gpu/src/baryprobe/probe.pixel.dxil
+ create mode 100644 crates/larp-gpu/src/baryprobe/probe.pixel.hlsl
+ create mode 100644 crates/larp-gpu/src/baryprobe/probe.rootsig.bin
+ create mode 100644 crates/larp-gpu/src/baryprobe/probe.vertex.dxil
+ create mode 100644 crates/larp-gpu/src/baryprobe/probe.vertex.hlsl
+
+diff --git a/crates/larp-gpu/src/baryprobe.rs b/crates/larp-gpu/src/baryprobe.rs
+new file mode 100644
+index 0000000..d2af527
+--- /dev/null
++++ b/crates/larp-gpu/src/baryprobe.rs
+@@ -0,0 +1,90 @@
++//! Whether the host driver can compile a pixel shader that reads
++//! `SV_Barycentrics`, asked once when the device is made.
++//!
++//! NVIDIA's 621.24 (32.0.16.2124, RTX 5080) reports
++//! `BarycentricsSupported` and then refuses every pipeline whose pixel
++//! shader reads the value, with `E_OUTOFMEMORY` and a breakpoint inside
++//! `nvgpucomp64.dll`, whatever the shader model (6.1 to 6.8) and with
++//! memory free: a two-line pixel shader from `dxc` in a program of ours
++//! alone is refused the same. `GetAttributeAtVertex` compiles. The
++//! translation reads barycentrics wherever the console's program
++//! interpolates by hand (some 7% of the title's pixel shaders in a sample
++//! of 500: reticle, wind, particle shadows, hair, bloom), so on such a
++//! driver those draws are lost.
++//!
++//! The probe is that small pipeline (`baryprobe/*.hlsl`, compiled with the
++//! Windows SDK's `dxc -T vs_6_6` / `ps_6_6` and an empty root signature).
++//! Its answer is said once, and [`refused`] lets the pipeline maker keep a
++//! refusal for want of memory as final instead of making it again
++//! (`pipeline::make`): on such a driver it is the driver's answer, not
++//! the memory's.
++
++use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
++
++static VERTEX: &[u8] = include_bytes!("baryprobe/probe.vertex.dxil");
++static PIXEL: &[u8] = include_bytes!("baryprobe/probe.pixel.dxil");
++static ROOT: &[u8] = include_bytes!("baryprobe/probe.rootsig.bin");
++
++static REFUSED: AtomicBool = AtomicBool::new(false);
++
++/// Whether the driver refused the probe: it cannot compile a read of
++/// `SV_Barycentrics`.
++pub(crate) fn refused() -> bool {
++    REFUSED.load(Relaxed)
++}
++
++/// Makes the probe's pipeline on `device` and says what the driver answered.
++pub(crate) fn run(device: &ID3D12Device) {
++    let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
++    // SAFETY: a plain query that fills our structure.
++    let supported = unsafe {
++        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
++    }
++    .is_ok()
++        && o3.BarycentricsSupported.as_bool();
++    // SAFETY: the blobs live for the program; the description points at
++    // them and at the root signature for the length of the call.
++    let made = unsafe {
++        device.CreateRootSignature::<ID3D12RootSignature>(0, ROOT).and_then(|root| {
++            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::transmute_copy(&root),
++                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: VERTEX.as_ptr().cast(), BytecodeLength: VERTEX.len() },
++                PS: D3D12_SHADER_BYTECODE { pShaderBytecode: PIXEL.as_ptr().cast(), BytecodeLength: PIXEL.len() },
++                SampleMask: u32::MAX,
++                RasterizerState: D3D12_RASTERIZER_DESC {
++                    FillMode: D3D12_FILL_MODE_SOLID,
++                    CullMode: D3D12_CULL_MODE_NONE,
++                    DepthClipEnable: true.into(),
++                    ..Default::default()
++                },
++                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
++                NumRenderTargets: 1,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                ..Default::default()
++            };
++            desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
++            desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 15;
++            device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
++        })
++    };
++    match made {
++        Ok(_) => tracing::info!(supported, "barycentrics: the driver compiles a pixel shader that reads SV_Barycentrics"),
++        Err(e) => {
++            REFUSED.store(true, Relaxed);
++            // Before anything is translated: the shader cache's key reads it.
++            larp_shader::emit::set_computed_barycentrics(true);
++            tracing::warn!(
++                supported,
++                error = %e,
++                computed = larp_shader::emit::computed_barycentrics(),
++                "barycentrics: this driver refuses every pixel shader that reads SV_Barycentrics (a two-line probe of \
++                 ours is refused). The weights are computed from the vertices' clip positions instead \
++                 (LARP_COMPUTED_BARYCENTRICS=0 turns that off; the title's draws that interpolate by hand, some 7% \
++                 of its pixel shaders, are then lost). Refusals of pipelines for want of memory are kept as final"
++            );
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/baryprobe/probe.pixel.dxil b/crates/larp-gpu/src/baryprobe/probe.pixel.dxil
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9a1440b8cdcd0150c5cf21723ec8f953108f805
+GIT binary patch
+literal 3172
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/larp-gpu/src/baryprobe/probe.pixel.hlsl b/crates/larp-gpu/src/baryprobe/probe.pixel.hlsl
+new file mode 100644
+index 0000000..5974870
+--- /dev/null
++++ b/crates/larp-gpu/src/baryprobe/probe.pixel.hlsl
+@@ -0,0 +1 @@
++float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0, float3 bary : SV_Barycentrics) : SV_Target { return float4(uv, bary.z, 1); }
+diff --git a/crates/larp-gpu/src/baryprobe/probe.rootsig.bin b/crates/larp-gpu/src/baryprobe/probe.rootsig.bin
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b885bc0c6a3b3b70c4f97114f293cd02301bdcc
+GIT binary patch
+literal 68
+zcmZ>XaB@D~BvEO3`(X3rJ9S3U9La`^3=9k|Kn$W)fH){5*gyhEGXXIOfY=}aqX8&^
+B3QGV0
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/larp-gpu/src/baryprobe/probe.vertex.dxil b/crates/larp-gpu/src/baryprobe/probe.vertex.dxil
+new file mode 100644
+index 0000000000000000000000000000000000000000..364d6fa7274181021ce85d377dcfb9b684f6a201
+GIT binary patch
+literal 3020
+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
+Dn|zH9
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/larp-gpu/src/baryprobe/probe.vertex.hlsl b/crates/larp-gpu/src/baryprobe/probe.vertex.hlsl
+new file mode 100644
+index 0000000..5514a18
+--- /dev/null
++++ b/crates/larp-gpu/src/baryprobe/probe.vertex.hlsl
+@@ -0,0 +1,2 @@
++struct O { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
++O main(uint id : SV_VertexID) { O o; o.uv = float2((id << 1) & 2, id & 2); o.pos = float4(o.uv * 2 - 1, 0, 1); return o; }
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 53e615d..52d5409 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3164,6 +3164,7 @@ fn create() -> windows::core::Result<Host> {
+         crate::tdr::log();
+         #[cfg(feature = "aftermath")]
+         crate::aftermath::initialize(&device);
++        crate::baryprobe::run(&device);
+         // The runtime's background work (the driver compiling shaders again
+         // on the "D3D Background Thread"s, for minutes after pipelines were
+         // made or loaded) is left as it is: while those threads ran, the
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index dcfc5a6..86fa1e7 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -23,6 +23,7 @@ mod allocators;
+ mod askwhy;
+ mod texheap;
+ mod barriers;
++mod baryprobe;
+ mod byteviews;
+ mod pix;
+ mod made;
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+index 8dcfcff..eab22c3 100644
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -85,6 +85,7 @@ fn build() -> &'static [u8; 32] {
+             u8::from(larp_shader::emit::join_edges()),
+         ]);
+         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
++        hash.update(&[u8::from(larp_shader::emit::computed_barycentrics())]);
+         // So are the switches a translation reads: without them here a
+         // run with a translator switch set is served the translations an
+         // earlier run of the same executable cached with the switch unset.
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index 98dcda9..3e4ca63 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -92,6 +92,9 @@ pub(crate) struct Usage {
+     pub heap_samplers: bool,
+     /// A 64-bit atomic.
+     pub atomic64: bool,
++    /// A read of another vertex's attribute (`attributeAtVertex`), which
++    /// asks for the barycentrics feature.
++    pub attribute_at_vertex: bool,
+ }
+ 
+ const EMPTY_SLOT: u32 = u32::MAX;
+@@ -321,6 +324,7 @@ struct FixedFuncs {
+ /// Precomputed per-function category for [`Module::usage`].
+ #[derive(Clone, Copy)]
+ enum UsageCall {
++    AttributeAtVertex,
+     Other,
+     Wave,
+     Heap,
+@@ -1392,6 +1396,8 @@ impl Module {
+             let name = full.strip_prefix("dx.op.").unwrap_or(full);
+             let kind = if name.starts_with("wave") || name.starts_with("quad") {
+                 UsageCall::Wave
++            } else if name.starts_with("attributeAtVertex") {
++                UsageCall::AttributeAtVertex
+             } else if name == "createHandleFromHeap" {
+                 UsageCall::Heap
+             } else if name.starts_with("atomic") && name.ends_with(".i64") {
+@@ -1438,6 +1444,7 @@ impl Module {
+                 };
+                 match call_kind[*f as usize] {
+                     UsageCall::Wave => u.wave_ops = true,
++                    UsageCall::AttributeAtVertex => u.attribute_at_vertex = true,
+                     UsageCall::Heap => match args.get(2).and_then(|&s| self.int_k(s)) {
+                         Some((_, 0)) => u.heap_views = true,
+                         _ => u.heap_samplers = true,
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index ee4f00a..ba1b35c 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -9,7 +9,7 @@
+ use std::collections::{BTreeMap, HashMap, HashSet};
+ 
+ use super::UserData;
+-use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, pred};
++use super::bitcode::{Attr, Bin, Cast, Module, Rmw, Term, V, pred};
+ use super::container::SigElement;
+ use super::shader::{Shader, flags};
+ use crate::ShaderError;
+@@ -497,6 +497,9 @@ struct Lower<'a> {
+     lane_fail: HashMap<Value, Why>,
+     vals: HashMap<Value, Val>,
+     floats: HashMap<Value, V>,
++    /// Computed barycentrics i and j as raw bits, by interpolation mode
++    /// ([`Lower::computed_barycentric`]).
++    bary_made: HashMap<u8, [V; 2]>,
+     /// DXIL block per IR block (unreachable: none).
+     block: Vec<Option<usize>>,
+     cur: usize,
+@@ -2402,6 +2405,69 @@ thread_local! {
+ }
+ 
+ 
++/// Whether the host cannot read `SV_Barycentrics` ([`set_computed_barycentrics`]).
++static COMPUTED_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// The host's driver refuses pixel shaders that read `SV_Barycentrics`
++/// (NVIDIA 621.24 and 621.47 on an RTX 5080 do, while reporting the feature:
++/// `larp_gpu::baryprobe`), so the weights are computed instead
++/// ([`computed_barycentrics`]). Set before anything is translated; part of
++/// the shader cache's key.
++pub fn set_computed_barycentrics(on: bool) {
++    COMPUTED_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// Whether barycentric weights are computed from the clip positions of the
++/// triangle's vertices instead of read from `SV_Barycentrics`: the host's
++/// driver cannot read them ([`set_computed_barycentrics`]), or
++/// `LARP_COMPUTED_BARYCENTRICS=1` asks (`0` forbids).
++///
++/// Every stage with a position output then also writes the position to
++/// [`CLIP_NAME`] 0 and 1 (rows [`CLIP_ROWS`]: the stages are translated
++/// apart, so the rows are fixed), and a pixel program that reads a
++/// barycentric declares the first interpolated (P, the pixel's clip
++/// position) and the second constant (p0, p1, p2 with `attributeAtVertex`,
++/// which such a driver does compile). With d = P - p0, e1 = p1 - p0,
++/// e2 = p2 - p0 and n = e1 x e2, over (x, y, w):
++/// i = (d x e2) . n / n . n and j = (e1 x d) . n / n . n,
++/// the weights of vertices 1 and 2, perspective-correct as clip space is
++/// linear in them. The screen-linear ones are i w1 / s and j w2 / s with
++/// s = (1 - i - j) w0 + i w1 + j w2.
++pub fn computed_barycentrics() -> bool {
++    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
++    let asked = ASKED.get_or_init(|| match std::env::var("LARP_COMPUTED_BARYCENTRICS").ok()?.trim() {
++        "1" => Some(true),
++        "0" => Some(false),
++        _ => None,
++    });
++    asked.unwrap_or_else(|| COMPUTED_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed))
++}
++
++/// The semantic of the two copies of the position ([`computed_barycentrics`]).
++pub(crate) const CLIP_NAME: &str = "LARPCLIP";
++/// Their rows, the last two a signature has.
++pub(crate) const CLIP_ROWS: [u32; 2] = [30, 31];
++
++/// The two copies of the position a stage with a position output writes
++/// ([`computed_barycentrics`]), or why they cannot be added to `outputs`.
++pub(crate) fn clip_outputs(outputs: &[SigElement]) -> Result<[SigElement; 2], &'static str> {
++    if outputs.iter().any(|e| e.row.is_some_and(|r| r + 1 > CLIP_ROWS[0])) {
++        return Err("outputs in the rows the clip positions for computed barycentrics take");
++    }
++    Ok([0u32, 1].map(|index| SigElement {
++        name: CLIP_NAME.into(),
++        index,
++        kind: 0,
++        comp: 9,
++        interp: if index == 0 { 2 } else { 1 },
++        row: Some(CLIP_ROWS[index as usize]),
++        col: 0,
++        cols: 4,
++        usage: 0,
++        half: false,
++    }))
++}
++
+ /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
+ /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
+ pub fn set_host_max_wave(lanes: u32) {
+@@ -3161,6 +3227,7 @@ impl<'a> Lower<'a> {
+             lane_fail: HashMap::new(),
+             vals: HashMap::new(),
+             floats: HashMap::new(),
++            bary_made: HashMap::new(),
+             block: vec![None; p.blocks.len()],
+             cur: 0,
+             bools: HashMap::new(),
+@@ -4369,6 +4436,9 @@ impl<'a> Lower<'a> {
+         if index > 1 {
+             return Val::Missing("pull-model barycentrics");
+         }
++        if computed_barycentrics() {
++            return self.computed_barycentric(mode, index);
++        }
+         // One element per interpolation mode (the console's own, if its
+         // signature declares one): DXIL allows two.
+         let bary = |e: &SigElement| e.kind == 28;
+@@ -4411,6 +4481,106 @@ impl<'a> Lower<'a> {
+         self.load_any_input(id, index + 1)
+     }
+ 
++    /// Barycentric `index` (0 i, 1 j) of interpolation mode `mode`, computed
++    /// from the clip positions the stage before writes
++    /// ([`computed_barycentrics`]), as raw bits; made once per mode, in the
++    /// entry block.
++    fn computed_barycentric(&mut self, mode: u8, index: u8) -> Val {
++        if let Some(made) = self.bary_made.get(&mode) {
++            return Val::I32(made[usize::from(index)]);
++        }
++        // P is evaluated where the mode evaluates (centre, centroid or
++        // sample), always with perspective.
++        let at = match mode {
++            2 | 4 => 2,
++            3 | 5 => 3,
++            _ => 6,
++        };
++        let mut ids = [0usize; 2];
++        for (k, interp) in [(0usize, at), (1, 1)] {
++            let found = self.s.inputs.iter().position(|e| e.name == CLIP_NAME && e.index == k as u32);
++            ids[k] = match found {
++                Some(id) if self.s.inputs[id].interp == interp => id,
++                Some(_) => return Val::Missing("computed barycentrics evaluated at two places"),
++                None => {
++                    if self.s.inputs.iter().any(|e| e.name != CLIP_NAME && e.row.is_some_and(|r| r + 1 > CLIP_ROWS[0])) {
++                        return Val::Missing("inputs in the rows the clip positions for computed barycentrics take");
++                    }
++                    self.s.inputs.push(SigElement {
++                        name: CLIP_NAME.into(),
++                        index: k as u32,
++                        kind: 0,
++                        comp: 9,
++                        interp,
++                        row: Some(CLIP_ROWS[k]),
++                        col: 0,
++                        cols: 4,
++                        usage: 0,
++                        half: false,
++                    });
++                    self.s.inputs.len() - 1
++                }
++            };
++        }
++        let entry = self.s.entry;
++        let f32t = self.s.t.f32;
++        // (x, y, w) of P and of the three vertices.
++        const XYW: [u8; 3] = [0, 1, 3];
++        let mut loaded = Vec::with_capacity(3);
++        for col in XYW {
++            let Val::I32(bits) = self.load_any_input(ids[0], col) else {
++                return Val::Missing("an input");
++            };
++            loaded.push(self.s.m.cast(entry, Cast::Bitcast, bits, f32t));
++        }
++        let p: [V; 3] = [loaded[0], loaded[1], loaded[2]];
++        let vertex: [[V; 3]; 3] = [0u8, 1, 2].map(|k| XYW.map(|col| self.vertex_input(ids[1], col, k)));
++        let m = &mut self.s.m;
++        let sub = |m: &mut Module, a: [V; 3], b: [V; 3]| [0, 1, 2].map(|c| m.bin(entry, Bin::Sub, a[c], b[c]));
++        let cross = |m: &mut Module, a: [V; 3], b: [V; 3]| {
++            [(1, 2), (2, 0), (0, 1)].map(|(u, v)| {
++                let l = m.bin(entry, Bin::Mul, a[u], b[v]);
++                let r = m.bin(entry, Bin::Mul, a[v], b[u]);
++                m.bin(entry, Bin::Sub, l, r)
++            })
++        };
++        let dot = |m: &mut Module, a: [V; 3], b: [V; 3]| {
++            let x = m.bin(entry, Bin::Mul, a[0], b[0]);
++            let y = m.bin(entry, Bin::Mul, a[1], b[1]);
++            let z = m.bin(entry, Bin::Mul, a[2], b[2]);
++            let xy = m.bin(entry, Bin::Add, x, y);
++            m.bin(entry, Bin::Add, xy, z)
++        };
++        let d = sub(m, p, vertex[0]);
++        let e1 = sub(m, vertex[1], vertex[0]);
++        let e2 = sub(m, vertex[2], vertex[0]);
++        let n = cross(m, e1, e2);
++        let nn = dot(m, n, n);
++        let de2 = cross(m, d, e2);
++        let e1d = cross(m, e1, d);
++        let i_n = dot(m, de2, n);
++        let j_n = dot(m, e1d, n);
++        let mut i = m.bin(entry, Bin::SDiv, i_n, nn);
++        let mut j = m.bin(entry, Bin::SDiv, j_n, nn);
++        if matches!(mode, 4 | 5 | 7) {
++            // Screen-linear: each weight by its vertex's w, renormalised.
++            let one = m.f32(1f32.to_bits());
++            let ij = m.bin(entry, Bin::Add, i, j);
++            let b0 = m.bin(entry, Bin::Sub, one, ij);
++            let t0 = m.bin(entry, Bin::Mul, b0, vertex[0][2]);
++            let t1 = m.bin(entry, Bin::Mul, i, vertex[1][2]);
++            let t2 = m.bin(entry, Bin::Mul, j, vertex[2][2]);
++            let t01 = m.bin(entry, Bin::Add, t0, t1);
++            let s = m.bin(entry, Bin::Add, t01, t2);
++            i = m.bin(entry, Bin::SDiv, t1, s);
++            j = m.bin(entry, Bin::SDiv, t2, s);
++        }
++        let i32t = self.s.t.i32;
++        let made = [i, j].map(|w| self.s.m.cast(entry, Cast::Bitcast, w, i32t));
++        self.bary_made.insert(mode, made);
++        Val::I32(made[usize::from(index)])
++    }
++
+     fn i32_of(&mut self, v: Value) -> Result<V, Why> {
+         match self.get(v)? {
+             Val::I32(x) => Ok(x),
+@@ -14897,6 +15067,15 @@ impl<'a> Lower<'a> {
+             if let Some((id, col)) = found {
+                 stores.push((id, col, value, None));
+             }
++            // The position again, for the pixel stage's computed
++            // barycentrics ([`computed_barycentrics`]).
++            if e.target == Target::Position(0) {
++                for (id, o) in outputs.iter().enumerate() {
++                    if o.name == CLIP_NAME {
++                        stores.push((id, ch, value, None));
++                    }
++                }
++            }
+         }
+         fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
+             if primitive {
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index f3cb25d..1e3e34d 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -124,8 +124,8 @@ use crate::{ShaderError, io, ir, resource, structure};
+ 
+ pub use sampler::StaticSampler;
+ pub use lower::{
+-    bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_uses_wave32, set_host_amd,
+-    set_host_max_wave, set_host_nvidia,
++    bvh_fences_enabled, computed_barycentrics, coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_uses_wave32, set_host_amd,
++    set_computed_barycentrics, set_host_max_wave, set_host_nvidia,
+ };
+ pub use rect::rect_list_gs;
+ pub use shader::{
+@@ -1267,6 +1267,12 @@ fn emit_program(
+             _ => 0,
+         });
+     }
++    // The position twice more, for the pixel stage's computed barycentrics
++    // where the host cannot read SV_Barycentrics (`lower::computed_barycentrics`).
++    if !pixel && lower::computed_barycentrics() && outputs.iter().any(|e| e.kind == 3) {
++        let clip = lower::clip_outputs(&outputs).map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
++        outputs.extend(clip);
++    }
+     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
+     // wants the position centroid (or per sample), as DXC declares it then.
+     if pixel && outputs.iter().any(|e| matches!(e.kind, 18 | 19)) {
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index 553eee8..4b8074f 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -852,6 +852,14 @@ impl Shader {
+                 (flags::RESOURCE_HEAP, used.heap_views),
+                 (flags::SAMPLER_HEAP, used.heap_samplers),
+                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
++                // (Computed barycentrics read the vertices' clip positions
++                // with attributeAtVertex; a read the clean-up removed
++                // leaves nothing that asks for the feature, unless the
++                // signature still declares SV_Barycentrics.)
++                (
++                    flags::BARYCENTRICS,
++                    used.attribute_at_vertex || self.inputs.iter().any(|e| e.kind == 28),
++                ),
+             ] {
+                 if !used {
+                     self.flags &= !flag;
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 291d7d2..ff743e9 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -129,6 +129,7 @@ pub fn aux_sources() -> &'static [&'static str] {
+ pub const SWITCHES: &[&str] = &[
+     "LARP_BVH_FENCES",
+     "LARP_COHERENT_VIEWS",
++    "LARP_COMPUTED_BARYCENTRICS",
+     "LARP_DEFER_DISCARDS",
+     "LARP_HEAP_FIRST_LANE",
+     "LARP_HOST_WAVE",
+-- 
+2.56.1
+
+
+From d3e5f215824123fb12a0d7080afd1ae99ade04af Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:48:19 +1300
+Subject: [PATCH 2/2] Honor computed barycentrics in the startup capability
+ check
+
+---
+ crates/larp-gpu/src/host.rs | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 52d5409..fecc8bb 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2646,7 +2646,7 @@ const WINE_SHADER_CAPS: &str = " Under Wine/Proton these capabilities come from
+                                 vkd3d-proton and the Vulkan driver are current.";
+ 
+ /// The text a run refused for missing `SV_Barycentrics` and/or SM 6.6 mesh
+-/// shaders stops with. There is no software fallback for either capability.
++/// shaders stops with when the available shader paths cannot satisfy the requirement.
+ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, wine: bool) -> String {
+     let missing = shader_cap_names(missing_barycentrics, missing_mesh_shaders);
+     format!(
+@@ -2658,11 +2658,14 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
+     )
+ }
+ 
+-/// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
+-/// (SM 6.6), before `require_ray_queries` runs so cards without these
+-/// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
++/// Stops the run when a required shader capability has no usable path,
++/// before the ray-query requirement is checked.
+ fn require_shader_caps(device: &ID3D12Device) {
+-    let barycentrics = barycentrics_supported(device);
++    let barycentrics = if larp_shader::emit::computed_barycentrics() {
++        Some(true)
++    } else {
++        barycentrics_supported(device)
++    };
+     let mesh_shaders = mesh_shaders_supported(device);
+     match required_shader_caps(barycentrics, mesh_shaders) {
+         RequiredShaderCaps::Supported => {}
+-- 
+2.56.1
+
